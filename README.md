@@ -74,7 +74,7 @@ Agent skill ecosystems often suffer from two extremes: either monolithic prompt 
 
 ### UI Engineering and Assets
 
-- [`awesome-ui-kit`](awesome-ui-kit/): Web components for AI chat interfaces, RAG search results, split-pane canvases, and agent execution monitors.
+- [`awesome-ui-kit`](awesome-ui-kit/): Registry-first assembly across 284 React/Vue/Vanilla components (AI chat, RAG, agent ops, flagship Light/Dark glass backdrops, dashboards, billing, docs), SSR+Vite MPA hardening, and Playwright visual audits.
 - [`gpui-liquid-glass`](gpui-liquid-glass/): Implements, repairs, and analyzes Apple Native Liquid Glass and vibrancy effects in Rust GPUI desktop applications.
 - [`split-image-assets`](split-image-assets/): Splits source images into reusable asset packages with alpha masks, layers, metadata, and quality checks.
 
@@ -92,7 +92,7 @@ Agent skill ecosystems often suffer from two extremes: either monolithic prompt 
 
 | Skill | When to use | Best for | Docs |
 | --- | --- | --- | --- |
-| `awesome-ui-kit` | You are assembling AI chat, RAG, canvas, or agent interfaces | copy-paste AI web components, multi-framework support | [Guide](docs/usage/awesome-ui-kit.md) |
+| `awesome-ui-kit` | You are building or upgrading ANY web UI (AI chat, RAG, agent ops, flagship glass landing stages, dashboards, docs) | registry-first 284-component assembly, Light/Dark glass backdrops, Vite MPA & Playwright audits | [Guide](docs/usage/awesome-ui-kit.md) |
 | `best-project-memory` | You need durable repo memory across long-running work | restoring context, recording decisions, keeping TODOs and handoffs current | [Guide](docs/usage/best-project-memory.md) |
 | `cloudphone-adb-tunnel` | You need ADB/scrcpy to a non-root cloud phone over the internet | FRP STCP relay, Termux frpc deployment, phantom-process hardening | [Guide](docs/usage/cloudphone-adb-tunnel.md) |
 | `codex-agent-worktree-setup` | You need an isolated Codex development thread bound to a branch | protected main worktrees, branch-bound agents, detached HEAD repair | [Guide](docs/usage/codex-agent-worktree-setup.md) |
@@ -178,7 +178,7 @@ Each skill conforms to the standard layout:
 ## Repository Layout
 
 ```text
-awesome-ui-kit/                     AI chat, RAG, reasoning viewer, and canvas components
+awesome-ui-kit/                     Registry-first 284-component web UI assembly & Playwright visual audit kit
 best-project-memory/                Cross-session project memory, decisions, and handoffs
 cloudphone-adb-tunnel/              FRP STCP relay for non-root Android cloud phone ADB
 codex-agent-worktree-setup/         Branch-bound isolated Git worktrees for agent threads

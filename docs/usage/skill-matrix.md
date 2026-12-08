@@ -8,7 +8,7 @@ For installation only, use the [Quickstart](quickstart.md).
 
 | Skill | When to use | Best for | Avoid when | Typical outputs | Docs |
 | --- | --- | --- | --- | --- | --- |
-| `awesome-ui-kit` | You are assembling AI chat, RAG, canvas, or agent interfaces | copy-paste AI web components, multi-framework support | you need backend LLM integration or generic CRUD admin tables | assembled AI pages, copy-ready component files | `docs/usage/awesome-ui-kit.md` |
+| `awesome-ui-kit` | You are building or upgrading ANY web UI (AI chat/RAG/canvas/agent consoles, flagship landing stages, Light/Dark glass backdrops, dashboards, billing, docs) | registry-first 284-component assembly across React/Vue/Vanilla, SSR+Vite MPA hardening, Playwright visual audits | you only need backend APIs with zero web UI | assembled production pages, copy-ready component files, verified 4-quadrant UI audits | `docs/usage/awesome-ui-kit.md` |
 | `best-project-memory` | You need durable project continuity across sessions | restoring context, keeping TODOs current, recording decisions, leaving handoffs | the work is a one-shot task with no continuity value | updated `.codex-memory/` files, session summaries, handoffs | `docs/usage/best-project-memory.md` |
 | `cloudphone-adb-tunnel` | You need ADB/scrcpy to a non-root Android cloud phone from anywhere | FRP STCP tunnels, Termux frpc keepalive, Android 13 hardening | the device is on the same LAN, or you need HTTPS/browser access to the phone | registered tunnel, `adb devices` showing `device`, hardened device | `docs/usage/cloudphone-adb-tunnel.md` |
 | `codex-agent-worktree-setup` | You need a Codex-visible process isolated from the primary checkout | branch-bound worktrees, protected main branches, detached HEAD repair | you only need a branch in the current checkout or no new Codex thread was requested | Codex thread, isolated worktree, verified branch mapping | `docs/usage/codex-agent-worktree-setup.md` |
@@ -28,7 +28,7 @@ For installation only, use the [Quickstart](quickstart.md).
 
 ## Pick By Problem Type
 
-- Need to assemble AI chat, RAG search, canvas, or agent interfaces: `awesome-ui-kit`
+- Need registry-first web UI assembly, Light/Dark glass backdrops, AI/Agent interfaces, dashboards, or Playwright visual audits: `awesome-ui-kit`
 - Need continuity and handoff discipline: `best-project-memory`
 - Need ADB or screen mirroring to a cloud phone over the internet: `cloudphone-adb-tunnel`
 - Need an isolated Codex thread or detached worktree repaired: `codex-agent-worktree-setup`
@@ -48,7 +48,7 @@ For installation only, use the [Quickstart](quickstart.md).
 
 ## Pick By Expected Output
 
-- assembled AI pages, copy-ready component files: `awesome-ui-kit`
+- assembled production pages, copy-ready component files, Playwright visual audits: `awesome-ui-kit`
 - `.codex-memory/` updates, durable TODOs, handoff notes: `best-project-memory`
 - working ADB tunnel to a non-root cloud phone, verified hardening: `cloudphone-adb-tunnel`
 - Codex thread, isolated worktree, verified branch mapping: `codex-agent-worktree-setup`
@@ -71,7 +71,7 @@ For installation only, use the [Quickstart](quickstart.md).
 `awesome-ui-kit`
 
 ```text
-Use $awesome-ui-kit to assemble a modern AI chat interface with streaming markdown and thinking blocks.
+Use $awesome-ui-kit to check the awesome-ui component registry first, assemble or upgrade this web UI with verified single-file components, apply Light/Dark ambient glass and bundle hardening, and verify visually across light/dark and desktop/mobile.
 ```
 
 `best-project-memory`

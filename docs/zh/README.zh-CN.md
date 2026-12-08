@@ -87,7 +87,7 @@
 
 | Skill | 何时使用 | 最适合处理 | 文档 |
 | --- | --- | --- | --- |
-| `awesome-ui-kit` | 需要组装 AI 聊天、RAG、Canvas 分屏或 Agent 控制台页面 | 复制即用 AI 网页原子组件、多前端框架对齐 | [Guide](../usage/awesome-ui-kit.md) |
+| `awesome-ui-kit` | 需要构建或重构任意 Web UI（AI 对话、Agent、旗舰玻璃落地页、控制台、计费与文档） | 强制查表复用 284 组件、Light/Dark 氛围背景、MPA 分片与 Playwright 巡检 | [Guide](../usage/awesome-ui-kit.md) |
 | `best-project-memory` | 需要跨会话保存项目状态 | 上下文恢复、决策记录、TODO 和交接 | [Guide](../usage/best-project-memory.md) |
 | `cloudphone-adb-tunnel` | 需要从公网远程 ADB/投屏无 root 云手机 | FRP STCP 隧道、Termux frpc 保活、Android 13 加固 | [Guide](../usage/cloudphone-adb-tunnel.md) |
 | `codex-agent-worktree-setup` | 需要创建与分支绑定的隔离 Codex 工作线程 | 保护主工作树、创建隔离 agent、修复 detached HEAD | [Guide](../usage/codex-agent-worktree-setup.md) |
@@ -177,7 +177,7 @@ cp -R <skill-folder> ~/.agents/skills/
 ## 仓库结构
 
 ```text
-awesome-ui-kit/                     AI 对话、RAG、Canvas 分屏与 Agent 监控组件包
+awesome-ui-kit/                     284 组件强制先查复用、Light/Dark 玻璃装配与 Playwright 视觉验收包
 best-project-memory/                跨会话项目上下文保持、决策记录与交接
 cloudphone-adb-tunnel/              非 root 安卓云手机 FRP STCP 远程 ADB 穿透包
 codex-agent-worktree-setup/         与分支绑定的隔离 Codex 工作线程包

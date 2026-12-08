@@ -1,0 +1,6 @@
+interface:
+  display_name: "Awesome UI Kit"
+  short_description: "Registry-first UI assembly, glass theming, and visual audits"
+  default_prompt: "Use $awesome-ui-kit to check the awesome-ui component registry first, assemble or upgrade this web UI with verified single-file components, apply production glass/performance/bundling hardening, and verify visually across light/dark and desktop/mobile."
+policy:
+  allow_implicit_invocation: true
