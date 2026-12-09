@@ -30,8 +30,9 @@ Do not use it when the machine already has a public IP (run sshd directly with f
 2. On the VPS: create the tunnel user, install the tunnel public key, set `GatewayPorts yes`, reload sshd, open the port in the firewall.
 3. On the inner machine: install openssh-server, create the login user, install the access public key, harden sshd (`PermitRootLogin prohibit-password`, `PasswordAuthentication no`), place the tunnel private key at mode `600`.
 4. Install `scripts/reverse-ssh-keepalive.sh`, replace the placeholders, start it with `nohup`.
-5. Add boot persistence: install `scripts/reverse-ssh-boot.service` (or a `@reboot` cron entry) so the tunnel survives machine reboots — `nohup` alone does not. Remember `Environment=HOME=...` when the unit runs as a different user.
-6. Verify from a third machine through the public endpoint; kill the tunnel ssh once and confirm it reconnects and the endpoint works again; then reboot the inner machine and confirm everything recovers without manual intervention.
+5. If the box also joins the EasyTier mesh, install `scripts/easytier-keepalive.sh` the same way and hook it into `start-all.sh`. It is a separate loop from the tunnel keepalive: every 10 s it checks the processes *and* probes the data plane end to end — `curl` the hub through the node's own SOCKS5 proxy, 3 consecutive failures → restart `easytier-core`; hub reachable but the node's Komari sample older than 180 s → restart `komari-agent`. A `pgrep`-only loop is blind to the real failure (2026-12-10: both processes alive, peer visible, rx/tx 0 B, SOCKS5 dead, sampling stopped). Fresh processes get a grace period and a post-restart cooldown so the loop never flaps a warming-up node; Komari only starts after a SOCKS5 probe to the hub returns HTTP, and is bounced after every `easytier` restart. See `SKILL.md` § EasyTier Mesh Keepalive.
+6. Add boot persistence: install `scripts/reverse-ssh-boot.service` (or a `@reboot` cron entry) so the tunnel survives machine reboots — `nohup` alone does not. Remember `Environment=HOME=...` when the unit runs as a different user.
+7. Verify from a third machine through the public endpoint; kill the tunnel ssh once and confirm it reconnects and the endpoint works again; then reboot the inner machine and confirm everything recovers without manual intervention.
 
 ## Boot Persistence
 
@@ -58,6 +59,7 @@ Watch out for:
 ## Verification
 
 - `ssh -p <REMOTE_PORT> -i access-key.pem <INNER_USER>@<VPS_IP>` reaches the inner machine.
+- For a mesh node: `curl -x socks5h://127.0.0.1:11080 <HUB>/api/nodes` succeeds through the node's own SOCKS5 proxy, and the node's Komari sample on `<HUB>/api/recent/<UUID>` is fresh (<180 s). Kill `easytier-core` once and confirm the loop restarts it and the probe passes again within ~1 min.
 - `ss -tlnp | grep <REMOTE_PORT>` on the VPS shows `0.0.0.0:<REMOTE_PORT>`.
 - Exactly one tunnel ssh process on the inner machine; it recovers within ~10s after being killed.
 - The endpoint file (`current-endpoint.txt`) contains the working access command.

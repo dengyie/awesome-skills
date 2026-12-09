@@ -16,6 +16,7 @@ class MuseReverseSshPackageTests(unittest.TestCase):
             ROOT / "SKILL.md",
             ROOT / "agents" / "openai.yaml",
             ROOT / "scripts" / "reverse-ssh-keepalive.sh",
+            ROOT / "scripts" / "easytier-keepalive.sh",
             ROOT / "scripts" / "reverse-ssh-boot.service",
             ROOT / "scripts" / "health-watch-loop.sh",
             ROOT.parent / "docs" / "usage" / "muse-reverse-ssh.md",
@@ -52,6 +53,53 @@ class MuseReverseSshPackageTests(unittest.TestCase):
             "StrictHostKeyChecking",
         ]:
             self.assertIn(expected, skill_text)
+
+    def test_easytier_keepalive_is_documented(self):
+        skill_text = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        for expected in [
+            "EasyTier Mesh Keepalive",
+            "easytier-keepalive.sh",
+            "process alive",  # process-alive != data-plane-alive is the v2 lesson
+            "socks5h://127.0.0.1",
+            "FAIL_MAX",
+            "STALE_S",
+            "data plane",
+        ]:
+            self.assertIn(expected, skill_text)
+
+    def test_easytier_keepalive_template_is_valid_and_probes_dataplane(self):
+        script = ROOT / "scripts" / "easytier-keepalive.sh"
+        content = script.read_text(encoding="utf-8")
+        self.assertTrue(content.startswith("#!/bin/sh"))
+        for expected in [
+            "hub_reachable",
+            "socks5h://127.0.0.1:",
+            "/api/nodes",
+            "/api/recent/",
+            "FAIL_MAX=3",
+            "COOLDOWN_ROUNDS=12",
+            "STALE_S=180",
+            'mkdir "$LOCKDIR"',  # atomic mkdir lock, not flock
+            "komari_age_s",
+            "check_dataplane",
+        ]:
+            self.assertIn(expected, content)
+        # Data-plane restarts kill exact PIDs only: on proot boxes pkill -f
+        # matches stale proot wrappers and can kill your own session. The
+        # phrase appears in a comment explaining the ban; no live code line
+        # may invoke it.
+        live_lines = [
+            line for line in content.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        live = "\n".join(live_lines)
+        self.assertNotIn("pkill -f", live)
+        self.assertNotIn("pgrep -f", live)
+        for cmd in (["sh", "-n"], ["bash", "-n"]):
+            result = subprocess.run(
+                [*cmd, str(script)], capture_output=True, text=True, timeout=30
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_boot_service_template_is_consistent(self):
         unit = ROOT / "scripts" / "reverse-ssh-boot.service"

@@ -1,6 +1,6 @@
 ---
 name: muse-reverse-ssh
-description: Use when exposing a machine without a public IP (cloud VM, container, home server) as a publicly reachable SSH server via a reverse SSH tunnel through a VPS; setting up a persistent keepalive supervisor for the tunnel; or diagnosing dropped tunnels, GatewayPorts binding failures, and forwarded-port access problems.
+description: Use when exposing a machine without a public IP (cloud VM, container, home server) as a publicly reachable SSH server via a reverse SSH tunnel through a VPS; setting up a persistent keepalive supervisor for the tunnel; keeping an EasyTier mesh node alive with data-plane probing (not just process checks); or diagnosing dropped tunnels, GatewayPorts binding failures, and forwarded-port access problems.
 ---
 
 # Muse Reverse SSH
@@ -160,6 +160,40 @@ Key options and why they matter:
   ssh -p <REMOTE_PORT> -i access-key.pem <INNER_USER>@<VPS_IP>
   ```
 
+## EasyTier Mesh Keepalive
+
+When the inner machine joins a mesh (EasyTier) instead of — or in addition to — a reverse tunnel, the tunnel keepalive above does not cover it. The mesh node needs its own supervisor (template: `scripts/easytier-keepalive.sh`, POSIX `sh`, shell + `curl` + GNU `date` only, no python3), run the same way:
+
+```bash
+nohup ./easytier-keepalive.sh >> fleet.log 2>&1 &
+```
+
+and hooked into the box's `start-all.sh` so a container/platform restart relaunches it (these boxes usually have no systemd and no autostart of their own).
+
+### The rule: process alive ≠ data plane alive
+
+A `pgrep`-only loop is blind to the failure mode that actually happens. Production lesson, 2026-12-10 (LinuxDO-VM `10.144.144.98`): `easytier-core` (pid 357) and `komari-agent` (pid 392) both stayed alive while the mesh data plane stalled — peer visible, rx/tx 0 B, SOCKS5 dead, Komari sampling stopped — and the old loop saw nothing wrong, so nothing ever recovered until a manual console run of `start-all.sh`. The v2 loop therefore probes the data plane end to end every 10 s, on top of checking that the processes exist:
+
+- **EasyTier:** `curl` the hub through the node's own SOCKS5 proxy (`curl -x socks5h://127.0.0.1:11080 <HUB>/api/nodes`, 5 s timeout). Unreachable 3 rounds in a row (`FAIL_MAX=3`, ~30 s) means the data plane is stalled → restart `easytier-core` (the loop restarts it on the next round). One failed probe restarts nothing: a single timeout is usually a transient blip.
+- **Komari:** hub reachable but this node's latest sample (`<HUB>/api/recent/<UUID>`, field `updated_at`) older than 180 s (`STALE_S=180`) means its WebSocket is dead → restart `komari-agent`. A fetch/parse failure (`age=-1`) counts as stale.
+- **Grace and cooldown, so recovery never becomes flapping:** a freshly started process is never restarted for a stall (`easytier` younger than 120 s, `komari` younger than 300 s — a normal (re)connect takes time), and after an `easytier` restart there is a 12-round (~2 min) cooldown before another data-plane restart.
+- **Komari starts only after the mesh is warm:** Komari reports its basic-info once, at agent start. If it starts before the SOCKS5 path to the hub is warm, basic-info fails and the hub never advances that session's `updated_at` even though metrics flow — so the loop waits for a real SOCKS5 probe to the hub to return an HTTP response before starting Komari, and bounces Komari after every `easytier` (re)start.
+- **Kill exact PIDs only, never `pkill -f` / `kill $(pgrep -f ...)`:** on a proot sandbox the platform SSH wraps every session in a proot whose cmdline embeds the full command text, so a pattern kill matches stale wrappers and can kill your own session. The template re-verifies each PID with `ps` just before the kill.
+- **Same single-instance rule as the tunnel keepalive:** atomic `mkdir` lockdir, no `flock`, no age-based reclaim (a healthy daemon's lock is always old). Stale means dead PID / cmdline mismatch only. After changing the loop script, verify with `ps` that the new loop process is actually running — a `start-all.sh` echo is not proof (once found a loop silently dead after a deploy).
+
+### The cheaper variant (Muse VM)
+
+On a normal persistent VM the same idea runs one level cheaper: the `easytier-keepalive.sh` there checks the anchored core commandline (`^.../easytier-core -c .../config.toml`) **plus** `ss -tln` showing `127.0.0.1:11080` listening, 10 s loop, 3 consecutive rounds of "process alive but SOCKS5 not listening" → kill and restart. A listening socket is a weaker signal than a hub probe through SOCKS5 (a socket can listen while the data plane is dead), so prefer the hub probe where the box can reach the hub; use the listen check only as the fast pre-check. The VM loop additionally re-adds runtime `port-forward` rules about once a minute while the core is healthy, because `easytier-cli port-forward add` rules are lost on every core restart and `add` does not deduplicate (check-then-add). The outer `health-watch.sh` also registers `easytier-core` as a check (same process + SOCKS5-listen dual criterion) with the keepalive as its repair, so a dead keepalive itself is relaunched by the resident loop.
+
+### Verify the mesh the same way
+
+```bash
+curl -s --max-time 5 -x socks5h://127.0.0.1:11080 <HUB>/api/nodes >/dev/null && echo "mesh data plane alive"
+curl -s --max-time 5 -x socks5h://127.0.0.1:11080 <HUB>/api/recent/<UUID> | grep -o '"updated_at":"[^"]*"'
+```
+
+Then kill `easytier-core` once and confirm the loop restarts it and the hub probe passes again within ~1 min — and, on a box where you can afford it, confirm a data-plane stall (not just a dead process) is what the loop catches: a `pgrep` check alone passing while the probe fails is the exact bug v2 exists to catch.
+
 ## Boot Persistence
 
 The keepalive supervisor only survives network drops. A machine reboot kills it silently — `nohup ... &` does not persist across boots, and without autostart the "server" stays down after every reboot with no alert. This is the most common cause of a tunnel that "just stops working" days later. Protect three layers independently:
@@ -237,6 +271,9 @@ Containers, reset-on-boot VMs, and spot instances wipe the root filesystem on re
 - **Supervisors should also watch `sshd`.** If the tunnel supervisor notices `sshd` gone but the `sshd` binary still exists, recreate `/run/sshd` if needed and restart sshd directly — a seconds-level fix, no full restore needed. If the binary is gone too (ephemeral rootfs, see below), reinstall from the offline deb cache first.
 - **On ephemeral machines, the `sshd` binary itself is gone after a reboot.** `openssh-server` is apt-installed, so on overlay / reset-on-boot root filesystems `/usr/sbin/sshd` vanishes along with everything else. A watchdog sshd-repair that only recreates `/run/sshd` and host keys, then runs `[ -x /usr/sbin/sshd ] && /usr/sbin/sshd`, silently does nothing — the `-x` guard skips the start and the check fails again, forcing a full restore every single time. Fix it at the root: in the watchdog's sshd repair, if the binary is missing, reinstall from the offline deb cache first (`DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold -i <cachedir>/openssh-*.deb`, no network needed), then recreate `/run/sshd`, regenerate host keys (`ssh-keygen -A`), align `sshd_config`, start, and re-check in a short retry loop (e.g. 3 × 2s) before declaring failure — a single check immediately after boot is racy under load.
 - **A live tunnel process does not mean a live tunnel.** A wedged `ssh` (dead TCP, live process) passes `pgrep -f "[s]sh.*-R <REMOTE_PORT>"` — pgrep only proves the process exists. Tunnel health checks must also confirm a real socket: iterate the candidate pids and require `ss -tnp` to show an ESTABLISHED socket owned by that pid.
+- **A live EasyTier process does not mean a live mesh.** Same failure, mesh flavour: `easytier-core` can stay alive while its data plane stalls (peer visible, rx/tx 0 B, SOCKS5 dead, Komari sampling stopped) — observed 2026-12-10, and a `pgrep`-only loop is blind to it. Probe the data plane end to end (`curl` the hub through the node's own SOCKS5 proxy; 3 consecutive failures → restart the core), and judge Komari by its sample age on the hub (`/api/recent/<UUID>`, >180 s stale → restart the agent), not by its process. Give fresh processes a grace period and a post-restart cooldown, or the loop flaps a node that is still warming up.
+- **Never `pkill -f` a supervisor or daemon on a proot box.** The platform SSH wraps sessions in a proot whose cmdline embeds the full command text; a pattern kill matches stale wrappers and can kill your own session. Kill exact PIDs only, re-verified with `ps` just before the kill.
+- **Komari must start after the mesh is warm, not before.** Its basic-info is reported once, at agent start; starting it before the SOCKS5 path to the hub is warm leaves the hub's `updated_at` frozen for that session even though metrics flow. Start Komari only after a real SOCKS5 probe to the hub returns an HTTP response, and bounce it after every `easytier` (re)start.
 - **Never silence repair diagnostics.** Redirecting every repair step to `/dev/null` turns "still failed" into a mystery — one sshd outage was only diagnosable via `dpkg.log` because `sshd`'s stderr had been discarded. Append repair output to the watchdog log instead; a quiet success costs nothing, a silent failure costs hours.
 
 Verify each layer separately: kill the tunnel ssh (layer 1), reboot the machine (layer 2), and for ephemeral setups simulate a full reset and confirm the watchdog restores service within one poll interval (layer 3).
@@ -292,3 +329,6 @@ Finally, reboot the inner machine (or restart the boot unit) and confirm the tun
 | `Permission denied (publickey)` on the access leg | access public key missing from the inner user's `authorized_keys` | reinstall `access-key.pub` |
 | Watchdog sshd repair does nothing after a reboot; always escalates to full restore | `openssh-server` binary wiped with the ephemeral rootfs; `[ -x /usr/sbin/sshd ] &&` guard silently skips the start | reinstall openssh from the offline deb cache inside the repair path, before recreating `/run/sshd` and host keys |
 | Tunnel checks green but the forwarded port is dead | wedged tunnel: dead TCP with a live ssh process fools `pgrep` | verify an ESTABLISHED socket per pid with `ss -tnp`, not just the process |
+| EasyTier process alive but mesh traffic is 0 B / SOCKS5 dead / Komari sampling stopped | data-plane stall: `pgrep`-only loop is blind to it (2026-12-10) | probe the hub through the node's SOCKS5 proxy; 3 consecutive failures → restart `easytier-core`; Komari sample age >180 s → restart `komari-agent` |
+| Komari sampling frozen even though its process runs and metrics flow | agent started before the SOCKS5 path was warm; its one-shot basic-info failed | start Komari only after a SOCKS5 probe to the hub returns HTTP; bounce it after every `easytier` (re)start |
+| Keepalive restart kills your own SSH session on a proot box | `pkill -f` matches proot wrappers whose cmdline embeds the command text | kill exact PIDs only, re-verified with `ps` just before the kill |
