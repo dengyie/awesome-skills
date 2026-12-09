@@ -17,6 +17,7 @@ class MuseReverseSshPackageTests(unittest.TestCase):
             ROOT / "agents" / "openai.yaml",
             ROOT / "scripts" / "reverse-ssh-keepalive.sh",
             ROOT / "scripts" / "easytier-keepalive.sh",
+            ROOT / "scripts" / "restore-after-replacement.sh",
             ROOT / "scripts" / "reverse-ssh-boot.service",
             ROOT / "scripts" / "health-watch-loop.sh",
             ROOT.parent / "docs" / "usage" / "muse-reverse-ssh.md",
@@ -64,6 +65,43 @@ class MuseReverseSshPackageTests(unittest.TestCase):
             "FAIL_MAX",
             "STALE_S",
             "data plane",
+            # v3 pattern (2026-12-10): the standing keepalive pattern
+            "The Muse Keepalive Pattern",
+            "restore-after-replacement.sh",
+            "persist-backup",
+        ]:
+            self.assertIn(expected, skill_text)
+
+    def test_restore_after_replacement_template_is_valid_and_idempotent(self):
+        script = ROOT / "scripts" / "restore-after-replacement.sh"
+        content = script.read_text(encoding="utf-8")
+        self.assertTrue(content.startswith("#!/bin/bash"))
+        for expected in [
+            "snapshot",  # refresh persist-backup from live /etc
+            "persist-backup",  # every /etc file the node needs, on durable disk
+            "ssh_host_ed25519_key",  # host keys backed up: fingerprint stays stable
+            "deb-cache",  # offline sshd reinstall, no apt needed
+            "dpkg --force-confdef --force-confold",  # never prompt on reinstall
+            "systemctl daemon-reload",
+            "enable --now",
+            "no user-level boot hook",  # honest gap: no auto-trigger after a wipe
+        ]:
+            self.assertIn(expected, content)
+        # Idempotent restore: only fill gaps, never clobber live keys.
+        self.assertIn('[ ! -f /etc/ssh/ssh_host_ed25519_key ]', content)
+        result = subprocess.run(
+            ["bash", "-n", str(script)], capture_output=True, text=True, timeout=30
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_overlay_wipe_without_reboot_is_documented(self):
+        skill_text = (ROOT / "SKILL.md").read_text(encoding="utf-8")
+        for expected in [
+            "without a reboot",  # 2026-12-10: platform replaced the overlay live
+            "persist-backup",
+            "restore-after-replacement.sh",
+            "fingerprint",  # fresh host keys force every client to update known_hosts
+            "SOCKS CONNECT",  # a CONNECT success reply is optimistic, not proof
         ]:
             self.assertIn(expected, skill_text)
 
@@ -82,6 +120,13 @@ class MuseReverseSshPackageTests(unittest.TestCase):
             'mkdir "$LOCKDIR"',  # atomic mkdir lock, not flock
             "komari_age_s",
             "check_dataplane",
+            # v3: stricter verdicts + machine-readable status (2026-12-10)
+            "peer_traffic_ok",  # a hub counts only if p2p AND moving bytes
+            "p2p",  # relay gossip with 0 B is a dead path, not a connection
+            "STATUS=$FLEET/status.json",  # atomic status JSON every round
+            "write_status",
+            "reapply_port_forwards",  # judged by re-listing, not exit code
+            "export TZ=",  # one timezone across loop and check scripts
         ]:
             self.assertIn(expected, content)
         # Data-plane restarts kill exact PIDs only: on proot boxes pkill -f

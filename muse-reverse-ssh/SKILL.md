@@ -1,6 +1,6 @@
 ---
 name: muse-reverse-ssh
-description: Use when exposing a machine without a public IP (cloud VM, container, home server) as a publicly reachable SSH server via a reverse SSH tunnel through a VPS; setting up a persistent keepalive supervisor for the tunnel; keeping an EasyTier mesh node alive with data-plane probing (not just process checks); or diagnosing dropped tunnels, GatewayPorts binding failures, and forwarded-port access problems.
+description: Use when exposing a machine without a public IP (cloud VM, container, home server) as a publicly reachable SSH server via a reverse SSH tunnel through a VPS; setting up a persistent keepalive supervisor for the tunnel; keeping an EasyTier mesh node alive with data-plane probing (not just process checks); rebuilding an overlay/ephemeral machine from a persistent backup after the platform wipes /etc without a reboot; or diagnosing dropped tunnels, GatewayPorts binding failures, and forwarded-port access problems.
 ---
 
 # Muse Reverse SSH
@@ -160,6 +160,49 @@ Key options and why they matter:
   ssh -p <REMOTE_PORT> -i access-key.pem <INNER_USER>@<VPS_IP>
   ```
 
+## The Muse Keepalive Pattern
+
+This is the standing pattern for every keepalive in the fleet (decided 2026-12-10, after the muse-vm2 outage): any new supervisor follows it, and any existing one is migrated to it when next touched. It is three layers, one verdict rule, one stall policy, and one rebuild rule — the rest is implementation detail.
+
+**Three layers, each supervising the one below:**
+
+1. **systemd units** (`Restart=always`, `RestartSec=10`) for the watch loop, the agent, and sshd — the cheapest supervisor; a dead process is relaunched in seconds with no agent involvement.
+2. **A zero-cost resident loop** on the machine (~60 s; the no-systemd fleet loop runs every 10 s) that runs the check script, self-heals, and writes an atomic status JSON. No `set -e` (the check exits 1 exactly when it finds degraded state — that is its job), each run wrapped in `timeout`, stdout discarded, stderr trimmed to the last ~200 lines.
+3. **A sparse external supervisor** whose only job is to verify the loop *process* lives (pidfile **and** `/proc/<pid>/cmdline`, never `kill -0` alone) and read the status file. Healthy means silent.
+
+**The verdict rule — process alive ≠ data plane alive, and only your own probe decides:**
+
+- Check the process (anchored full-cmdline match) **and** the local socket (`ss` shows the listener) **and** an end-to-end probe through the node's own path (hub HTTP 200 through its SOCKS5 proxy). Any one of them alone is a lie: a process can live with a dead data plane, a socket can listen while nothing flows, and a SOCKS CONNECT success reply is optimistic (a proxy can accept the handshake and swallow the payload — observed 2026-12-10, both hubs handshake-timing-out while the egress proxy passed TCP handshakes and dropped every byte).
+- The verdict belongs to a probe you control. A third-party banner (a laptop's SSH banner, another node's port) is auxiliary only: that machine may simply be off, which must never be read as *your* data plane being down. Record it in the status JSON; never let it flip the verdict.
+- A peer row "present" in the table is not "connected": a hub counts only if it is `p2p` **and** has moved bytes (rx or tx > 0 B). Relay gossip with 0 B is a dead path wearing a live label.
+
+**The stall policy — two kinds of failure, two treatments:**
+
+- Process missing/duplicated: repair immediately (that is not a stall).
+- Process alive but data plane dead: count consecutive failed rounds (`FAIL_MAX=3`); a freshly started process is never restarted for a stall (grace 120 s for easytier, 300 s for komari); after a restart, a cooldown (12 rounds / 600 s) before another data-plane restart. Recovery must never become flapping.
+- Kill exact PIDs only, re-verified with `ps` just before the kill. Never `pkill -f` on proot boxes (stale proot wrappers embed command text and a pattern kill can kill your own session).
+
+**Logging, time, and status discipline:**
+
+- Append to the ops log only on anomalies; trim the log when it grows (500 lines). An all-green run writes nothing.
+- One timezone everywhere (`export TZ=...` in every loop and check script). Mixed UTC/local log lines make outage chronology unreadable after the fact.
+- Every round writes an atomic status JSON (`.tmp` + `mv`): time, overall (`ok` / `failed` / `recovered`), stall count, and one field per check — including per-hub states and the auxiliary banner. The external supervisor reads this file; it never parses logs.
+- A passing re-verify replaces first-pass failures (`fixed` / `recovered`, never the stale `failed`).
+- Judge an action by re-checking its effect, not by its exit code: `port-forward add` can report a reload error yet still register the rule — re-list the rules afterwards.
+- Before editing a live supervisor script, copy a `.bak-<date>` and run `bash -n` on the new version.
+
+**The rebuild rule — assume /etc will disappear, and say plainly what happens then:**
+
+- On overlay/ephemeral machines, `/etc` (unit files, sshd config, host keys, `authorized_keys`, apt-installed binaries) can be wiped **without a reboot**. Observed 2026-12-10 on muse-vm2: the platform replaced the overlay at 05:38 (boot still the old one, `hatch-execd` restarted, `hatch-ca-trust` ran), wiping sshd, the keepalive loop, the Komari agent and their unit files in one stroke — the loop could not heal itself because its own unit file was gone.
+- So: keep a `persist-backup/` directory on the persistent disk holding copies of every `/etc` file the node needs (authorized_keys, sshd drop-in, **all ssh host keys**, unit files) plus an offline deb cache, and one idempotent rebuild script (template: `scripts/restore-after-replacement.sh`, `snapshot` to refresh the backup, `restore` to rebuild; safe to run on a healthy machine, fills gaps only). Back the host keys up **before** the first wipe, or every rebuild mints fresh keys, the fingerprint changes, and every client must update `known_hosts`. Restoring the same keys keeps the fingerprint stable across replacements.
+- Honest gap, stated in the runbook rather than papered over: if the platform has no user-level boot hook, nothing runs the rebuild automatically after a replacement — sshd is down at that point and nobody can SSH in to trigger it either. Recovery waits for the next operator session (or an external supervisor that can reach the box by another path). Do not claim the node self-recovers from a replacement.
+
+**Verification doctrine (what counts as proof):**
+
+- A claim about a path needs real bytes on that path: HTTP 200, a banner read, a fresh sample age — never a `connect()` success, a SOCKS CONNECT reply, a `pgrep` hit, or a peer-table row.
+- A memory claim needs the process breakdown first: `free` showing 93% used proves nothing on a shared cell — compare total RSS (`ps` sum) and `AnonPages` before concluding OOM. On muse-vm2 the guest's total RSS was ~350 MB with no OOM record; the 93% was the host/cell layer.
+- After changing a loop script, verify with `ps` that the new loop is actually running — a start script's echo is not proof.
+
 ## EasyTier Mesh Keepalive
 
 When the inner machine joins a mesh (EasyTier) instead of — or in addition to — a reverse tunnel, the tunnel keepalive above does not cover it. The mesh node needs its own supervisor (template: `scripts/easytier-keepalive.sh`, POSIX `sh`, shell + `curl` + GNU `date` only, no python3), run the same way:
@@ -172,7 +215,7 @@ and hooked into the box's `start-all.sh` so a container/platform restart relaunc
 
 ### The rule: process alive ≠ data plane alive
 
-A `pgrep`-only loop is blind to the failure mode that actually happens. Production lesson, 2026-12-10 (LinuxDO-VM `10.144.144.98`): `easytier-core` (pid 357) and `komari-agent` (pid 392) both stayed alive while the mesh data plane stalled — peer visible, rx/tx 0 B, SOCKS5 dead, Komari sampling stopped — and the old loop saw nothing wrong, so nothing ever recovered until a manual console run of `start-all.sh`. The v2 loop therefore probes the data plane end to end every 10 s, on top of checking that the processes exist:
+A `pgrep`-only loop is blind to the failure mode that actually happens. Production lesson, 2026-12-10 (LinuxDO-VM `10.144.144.98`): `easytier-core` (pid 357) and `komari-agent` (pid 392) both stayed alive while the mesh data plane stalled — peer visible, rx/tx 0 B, SOCKS5 dead, Komari sampling stopped — and the old loop saw nothing wrong, so nothing ever recovered until a manual console run of `start-all.sh`. The loop therefore probes the data plane end to end every 10 s, on top of checking that the processes exist (v3, 2026-12-10, tightens the verdicts — see below):
 
 - **EasyTier:** `curl` the hub through the node's own SOCKS5 proxy (`curl -x socks5h://127.0.0.1:11080 <HUB>/api/nodes`, 5 s timeout). Unreachable 3 rounds in a row (`FAIL_MAX=3`, ~30 s) means the data plane is stalled → restart `easytier-core` (the loop restarts it on the next round). One failed probe restarts nothing: a single timeout is usually a transient blip.
 - **Komari:** hub reachable but this node's latest sample (`<HUB>/api/recent/<UUID>`, field `updated_at`) older than 180 s (`STALE_S=180`) means its WebSocket is dead → restart `komari-agent`. A fetch/parse failure (`age=-1`) counts as stale.
@@ -180,6 +223,16 @@ A `pgrep`-only loop is blind to the failure mode that actually happens. Producti
 - **Komari starts only after the mesh is warm:** Komari reports its basic-info once, at agent start. If it starts before the SOCKS5 path to the hub is warm, basic-info fails and the hub never advances that session's `updated_at` even though metrics flow — so the loop waits for a real SOCKS5 probe to the hub to return an HTTP response before starting Komari, and bounces Komari after every `easytier` (re)start.
 - **Kill exact PIDs only, never `pkill -f` / `kill $(pgrep -f ...)`:** on a proot sandbox the platform SSH wraps every session in a proot whose cmdline embeds the full command text, so a pattern kill matches stale wrappers and can kill your own session. The template re-verifies each PID with `ps` just before the kill.
 - **Same single-instance rule as the tunnel keepalive:** atomic `mkdir` lockdir, no `flock`, no age-based reclaim (a healthy daemon's lock is always old). Stale means dead PID / cmdline mismatch only. After changing the loop script, verify with `ps` that the new loop process is actually running — a `start-all.sh` echo is not proof (once found a loop silently dead after a deploy).
+
+### v3: stricter verdicts, machine-readable status (2026-12-10, muse-vm2)
+
+The template is now fleet-loop v3 (`scripts/easytier-keepalive.sh`):
+
+- **The hub probe is the only data-plane verdict.** A third-party banner is demoted to an auxiliary field in the status JSON; it never flips the verdict.
+- **Peer traffic check:** where `easytier-cli` is available, a listed hub counts only if it is `p2p` **and** has moved bytes (rx or tx > 0 B). If no listed hub qualifies, that counts as a stall round (same `FAIL_MAX=3`, grace, and cooldown as a failed hub probe). The check is skipped when no hub hostnames are configured or the CLI is absent.
+- **Port-forward rules** (optional `$FLEET/port-forward.rules`, one `proto bind_addr dst_addr` per line) are re-applied check-then-add on healthy rounds and judged by re-listing the rules afterwards, not by the `add` exit code.
+- **Status JSON every round** (atomic write): time, overall, stall count, and per-check fields, so an external supervisor reads health without parsing logs.
+- **One timezone** (`export TZ=...`) across loop and check scripts.
 
 ### The cheaper variant (Muse VM)
 
@@ -190,9 +243,14 @@ On a normal persistent VM the same idea runs one level cheaper: the `easytier-ke
 ```bash
 curl -s --max-time 5 -x socks5h://127.0.0.1:11080 <HUB>/api/nodes >/dev/null && echo "mesh data plane alive"
 curl -s --max-time 5 -x socks5h://127.0.0.1:11080 <HUB>/api/recent/<UUID> | grep -o '"updated_at":"[^"]*"'
+# Peer verdict: a hub counts only when it is p2p AND has moved bytes.
+# A row that is present but relay with 0 B is a dead path, not a connection.
+./easytier-cli peer | grep -E "<HUB_HOSTNAME>"
 ```
 
 Then kill `easytier-core` once and confirm the loop restarts it and the hub probe passes again within ~1 min — and, on a box where you can afford it, confirm a data-plane stall (not just a dead process) is what the loop catches: a `pgrep` check alone passing while the probe fails is the exact bug v2 exists to catch.
+
+On an overlay/ephemeral box, also verify the rebuild path: run `restore-after-replacement.sh snapshot`, confirm `persist-backup/` holds `authorized_keys`, the sshd drop-in, all `ssh_host_*_key` files, and the unit files — then run `restore-after-replacement.sh restore` on the healthy machine and confirm it changes nothing (idempotent) and all three services stay active. Do not simulate a wipe by deleting `/etc` entries by hand unless you have another way into the box: after a real replacement sshd is down and there is no boot hook to trigger the restore, so a hand-deleted `/etc` can lock you out the same way.
 
 ## Boot Persistence
 
@@ -239,9 +297,9 @@ Pitfalls:
 
 ### Layer 3 — ephemeral machines (disk resets on reboot)
 
-Containers, reset-on-boot VMs, and spot instances wipe the root filesystem on reboot: no unit file, no cron entry, no installed package survives — only a designated data disk persists, if any. Layer 2 cannot work there because there is nothing durable left to trigger it. Use instead:
+Containers, reset-on-boot VMs, and spot instances wipe the root filesystem on reboot: no unit file, no cron entry, no installed package survives — only a designated data disk persists, if any. Layer 2 cannot work there because there is nothing durable left to trigger it. Worse, the wipe does not even need a reboot: on 2026-12-10 the platform replaced muse-vm2's overlay at 05:38 with the machine still up (boot still the old one), wiping `/etc` and every daemon in one stroke — the keepalive loop could not heal itself because its own unit file was gone. Design for that event, not just for reboots. Use instead:
 
-- **Idempotent restore script on the persistent disk.** One script that reinstalls packages, recreates users and keys, and restarts the keepalive — and is safe to run repeatedly (`id <user> || useradd ...`, `apt-get install -y` is idempotent, kill-and-restart supervisors rather than start-if-absent).
+- **Idempotent restore script on the persistent disk.** One script that reinstalls packages, recreates users and keys, and restarts the keepalive — and is safe to run repeatedly (`id <user> || useradd ...`, `apt-get install -y` is idempotent, kill-and-restart supervisors rather than start-if-absent). Template: `scripts/restore-after-replacement.sh` — `snapshot` refreshes the backup from live `/etc`, `restore` rebuilds (sshd from the deb cache → host keys → sshd drop-in and `authorized_keys` → unit files → `daemon-reload` → enable-and-start services). Keep a `persist-backup/` directory on the persistent disk with copies of every `/etc` file the node needs, **including all ssh host keys** — restoring the same keys keeps the fingerprint stable across replacements; minting fresh keys every rebuild forces every client to update `known_hosts`. State the honest gap in the runbook: with no user-level boot hook, nothing runs the restore automatically after a replacement, and sshd is down so nobody can SSH in to trigger it — recovery waits for the next operator session or an external supervisor that reaches the box by another path. Do not claim self-recovery from a replacement.
 - **Offline package cache for the restore path.** On reset-prone machines, `apt-get update/install` is the slowest and flakiest part of a restore (network, mirror issues, the platform's own apt reconciliation holding the lock). Pre-download the needed `.deb`s plus their dependency closure onto the persistent disk (`apt-cache depends --recurse --no-recommends ... <pkg> | apt-get download`), refresh on a schedule; the restore script installs with `dpkg -i <cachedir>/*.deb` first and only falls back to apt when the cache is missing or incomplete. Measured on a real reset-prone VM: ~7s offline vs 2–4 min via apt — recovery is then dominated by detection latency alone.
 - **External watchdog, two-tier (resident loop + supervisor).** When the machine itself can run shell, do not make an external poller do the checking: put the minute-level checks in a **zero-cost resident loop on the machine** (`health-watch-loop.sh`: every ~60–90s it runs the check script, which writes a JSON status file and self-heals), and demote the external watcher to a **sparse supervisor** whose only job is to verify the resident loop *process* lives and read its status file. This split matters most when the supervisor is an LLM/agent-driven scheduled task: every poll costs real tokens, and a 1-minute agent poll on an idle machine burned ~7% of a weekly free quota in production before this redesign. The resident loop does the same checks for free; a 5-minute supervisor cut the agent-side usage to ~1/5 of the 1-minute era (≈3–6M input tokens/day measured, vs ≈26M/day). Detection latency for a dead loop equals the supervisor interval — state that honestly instead of promising instant recovery. Five minutes is a calm default; production later tightened to 2.5 minutes after a churny platform kept killing the loop several times a night, accepting roughly double the supervisor cost (≈11M input/day) to halve the worst-case window to ≤2.5 min. Service-level faults are still caught by the loop itself in ~1 min regardless. Polling the supervisor faster barely shortens recovery while multiplying agent cost.
   - Supervisor liveness check is one fixed command — pidfile **and** `/proc/<pid>/cmdline` match (never `kill -0` alone; PIDs are reused after reboots and a stale pidfile can point at an innocent process):
@@ -275,6 +333,13 @@ Containers, reset-on-boot VMs, and spot instances wipe the root filesystem on re
 - **Never `pkill -f` a supervisor or daemon on a proot box.** The platform SSH wraps sessions in a proot whose cmdline embeds the full command text; a pattern kill matches stale wrappers and can kill your own session. Kill exact PIDs only, re-verified with `ps` just before the kill.
 - **Komari must start after the mesh is warm, not before.** Its basic-info is reported once, at agent start; starting it before the SOCKS5 path to the hub is warm leaves the hub's `updated_at` frozen for that session even though metrics flow. Start Komari only after a real SOCKS5 probe to the hub returns an HTTP response, and bounce it after every `easytier` (re)start.
 - **Never silence repair diagnostics.** Redirecting every repair step to `/dev/null` turns "still failed" into a mystery — one sshd outage was only diagnosable via `dpkg.log` because `sshd`'s stderr had been discarded. Append repair output to the watchdog log instead; a quiet success costs nothing, a silent failure costs hours.
+- **The overlay can be replaced without a reboot — and the keepalive cannot heal that.** On 2026-12-10 the platform wiped muse-vm2's `/etc` at 05:38 while the machine stayed up: sshd, the watch loop, the Komari agent and their unit files all died together, and the loop's own unit file was gone, so no in-machine supervisor could restart anything. The fix is not a better loop, it is `persist-backup/` + a one-command `restore-after-replacement.sh` on the persistent disk (see Layer 3) — and an honest runbook line saying recovery waits for the next operator session, because there is no boot hook to trigger it.
+- **Back up ssh host keys before the first wipe, or the fingerprint changes every rebuild.** muse-vm2's first overlay replacement minted fresh host keys (old fingerprint `SHA256:dW1z...` lost), forcing every client to update `known_hosts`. Restoring the same keys from `persist-backup/` keeps the fingerprint stable.
+- **A proxy handshake success is not a working path.** A new egress proxy passed TCP handshakes and swallowed every payload byte (both hubs handshake-timing-out, `github:22` banner empty) and was briefly misread as "the hub is walled". Verify a path with real bytes (HTTP 200, a banner read, a fresh sample age) — never with `connect()` success or a SOCKS CONNECT reply.
+- **A third-party banner is not your health signal.** A laptop's SSH banner as the data-plane canary fails the verdict whenever that laptop is simply off. The hub probe through your own SOCKS5 is the verdict; anything else is auxiliary.
+- **A peer-table row is not a connection.** Relay gossip with 0 B looks present and is dead. A hub counts only when `p2p` and moving bytes.
+- **`free` showing 93% used does not prove OOM on a shared cell.** Compare total process RSS and `AnonPages` first: muse-vm2's guest RSS was ~350 MB with no OOM record — the 93% was the host/cell layer.
+- **Unify the timezone in every loop and check script.** Mixed UTC/local log lines made the 05:38 outage chronology hard to read after the fact. One `export TZ=...` everywhere.
 
 Verify each layer separately: kill the tunnel ssh (layer 1), reboot the machine (layer 2), and for ephemeral setups simulate a full reset and confirm the watchdog restores service within one poll interval (layer 3).
 
@@ -332,3 +397,9 @@ Finally, reboot the inner machine (or restart the boot unit) and confirm the tun
 | EasyTier process alive but mesh traffic is 0 B / SOCKS5 dead / Komari sampling stopped | data-plane stall: `pgrep`-only loop is blind to it (2026-12-10) | probe the hub through the node's SOCKS5 proxy; 3 consecutive failures → restart `easytier-core`; Komari sample age >180 s → restart `komari-agent` |
 | Komari sampling frozen even though its process runs and metrics flow | agent started before the SOCKS5 path was warm; its one-shot basic-info failed | start Komari only after a SOCKS5 probe to the hub returns HTTP; bounce it after every `easytier` (re)start |
 | Keepalive restart kills your own SSH session on a proot box | `pkill -f` matches proot wrappers whose cmdline embeds the command text | kill exact PIDs only, re-verified with `ps` just before the kill |
+| Machine goes dark with no reboot, no OOM, and the keepalive never recovers | platform replaced the overlay without rebooting; the loop's own unit file was wiped too (2026-12-10) | `persist-backup/` + one-command `restore-after-replacement.sh` on the persistent disk; runbook states recovery waits for the next operator session (no boot hook) |
+| SSH host key fingerprint changed after an outage | fresh host keys minted on rebuild; the old keys were never backed up | back up all `ssh_host_*_key` files into `persist-backup/` before the first wipe; restore the same keys |
+| Hub peer shows in the table but traffic is 0 B | relay gossip, not a connection | hub counts only when `p2p` and rx/tx > 0 B; otherwise count a stall round |
+| Data-plane verdict flips when an unrelated laptop goes offline | verdict depended on a third-party banner | hub probe through the node's own SOCKS5 is the only verdict; banners are auxiliary fields |
+| Both hubs handshake-timeout at once, looks like the hub is walled | egress proxy passes TCP handshakes and swallows payload | verify with real bytes (HTTP 200, banner read); `connect()` success proves nothing |
+| `free` shows 93% used, looks like OOM | shared-cell accounting; guest RSS may be a fraction of it | compare total process RSS and `AnonPages` before concluding OOM |

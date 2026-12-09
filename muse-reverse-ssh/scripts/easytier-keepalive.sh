@@ -1,5 +1,5 @@
 #!/bin/sh
-# easytier-keepalive.sh — EasyTier mesh node keepalive (fleet-loop v2).
+# easytier-keepalive.sh — EasyTier mesh node keepalive (fleet-loop v3).
 #
 # Supervises easytier-core (no-tun mesh node) and komari-agent on a box with
 # no systemd (PID1 is sshd, proot sandbox, Docker VM, etc.). Shell + curl +
@@ -12,8 +12,8 @@
 #   3. chmod +x, then run:  nohup ./easytier-keepalive.sh >> fleet.log 2>&1 &
 #      and hook it into start-all.sh so a container/platform restart relaunches it.
 #
-# Why this is v2 — process-alive checks alone are NOT enough (production
-# lesson, 2026-12-10, LinuxDO-VM 10.144.144.98): easytier-core (pid 357) and
+# Why v2 — process-alive checks alone are NOT enough (production lesson,
+# 2026-12-10, LinuxDO-VM 10.144.144.98): easytier-core (pid 357) and
 # komari-agent (pid 392) both stayed alive while the mesh data plane stalled
 # — peer visible, rx/tx 0 B, SOCKS5 dead, Komari sampling stopped — and the
 # old pgrep-only loop saw nothing wrong, so nothing ever recovered. This loop
@@ -29,6 +29,25 @@
 #     normal (re)connect is never mistaken for a stall; after an easytier
 #     restart there is a 12-round cooldown before another data-plane restart,
 #     so the loop cannot flap a node that is still warming up.
+#
+# Why v3 — the verdicts got stricter, and the loop now reports machine-
+# readable status (production lessons, 2026-12-10, muse-vm2 10.144.144.82):
+#   * The hub probe through the node's own SOCKS5 is THE data-plane
+#     verdict. A third-party banner (e.g. a laptop's SSH banner) is only
+#     an auxiliary signal: that machine may simply be off, which must
+#     never be read as our data plane being down.
+#   * A peer row "present" in the table is NOT "connected": a hub counts
+#     only if it is p2p AND has moved bytes (rx or tx > 0 B). Relay gossip
+#     with 0 B is a dead path wearing a live label.
+#   * Port-forward rules are re-applied check-then-add on healthy rounds
+#     (core restarts drop runtime rules and `add` does not dedupe), and
+#     the add is judged by re-listing the rules afterwards — `add` can
+#     report a reload error yet still register the rule, so its exit code
+#     is not the verdict.
+#   * Every round writes an atomic status JSON (status.json via .tmp +
+#     mv) so an external supervisor can read health without parsing logs.
+#   * All timestamps use one timezone (export TZ below) — mixed UTC/local
+#     log lines make outage chronology unreadable after the fact.
 #
 # Two more production lessons baked in:
 #   * Komari reports its basic-info once, at agent start. If it starts
@@ -46,14 +65,18 @@
 # keepalive — no flock (fd inheritance), no age-based reclaim (a healthy
 # daemon's lock is always old; age-steal turns a second start into two
 # instances fighting). Stale means dead PID / cmdline mismatch only.
+export TZ=Asia/Shanghai  # <-- log timezone; unify it everywhere or timestamps mislead
 FLEET=/root/fleet                    # <-- durable dir holding bin/, config, logs
-BIN=$FLEET/bin                       # <-- easytier-core, komari-agent live here
+BIN=$FLEET/bin                       # <-- easytier-core, easytier-cli, komari-agent live here
 LOG=$FLEET/fleet.log
+STATUS=$FLEET/status.json
 HUB=http://10.144.144.2:25774        # <-- Komari hub reachable over the mesh
 UUID=00000000-0000-0000-0000-000000000000  # <-- this node's Komari client UUID
 SOCKS5_PORT=11080                    # <-- easytier SOCKS5 listener (127.0.0.1)
 RPC_PORT=15888                       # <-- easytier --rpc-portal (127.0.0.1)
 KOMARI_ENV=$FLEET/komari-agent.env   # <-- komari env file (600); empty/absent = no env
+PEER_HOSTS=""                        # <-- space-separated hub hostnames to verify, e.g. "tencent-hub hk-hub"; empty = skip peer-traffic check
+PF_RULES=$FLEET/port-forward.rules   # <-- one "proto bind_addr dst_addr" per line; absent/empty = no-op
 # Consecutive hub-unreachable rounds before restarting easytier (3 x 10s).
 FAIL_MAX=3
 # Rounds to wait after an easytier restart before another dataplane restart.
@@ -131,12 +154,73 @@ komari_age_s() {
   echo $((now - t))
 }
 
+# Peer-traffic verdict (v3): a hub row counts only if it is p2p AND has
+# moved bytes. Presence in the peer table alone can be relay gossip with
+# 0 B and a dead data path. Returns 0 if at least one listed hub is
+# p2p-with-traffic (or if the check is disabled / easytier-cli missing).
+peer_traffic_ok() {
+  [ -z "$PEER_HOSTS" ] && return 0
+  [ -x "$BIN/easytier-cli" ] || return 0
+  peers=$(timeout 10 "$BIN/easytier-cli" peer 2>/dev/null || true)
+  for h in $PEER_HOSTS; do
+    row=$(echo "$peers" | grep -F "$h" | head -1)
+    [ -z "$row" ] && continue
+    cost=$(echo "$row" | awk -F'|' '{gsub(/ /,"",$4); print $4}')
+    rx=$(echo "$row" | awk -F'|' '{gsub(/^ +| +$/,"",$7); print $7}')
+    tx=$(echo "$row" | awk -F'|' '{gsub(/^ +| +$/,"",$8); print $8}')
+    if [ "$cost" = "p2p" ] && { [ "$rx" != "0 B" ] || [ "$tx" != "0 B" ]; }; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Re-apply port-forward rules from $PF_RULES on healthy rounds (v3):
+# core restarts drop runtime rules and `add` does not dedupe, so list
+# first and add only the missing ones — and judge the add by re-listing,
+# not by its exit code (`add` can report a reload error yet still
+# register the rule).
+reapply_port_forwards() {
+  [ -s "$PF_RULES" ] || return 0
+  [ -x "$BIN/easytier-cli" ] || return 0
+  existing=$(timeout 10 "$BIN/easytier-cli" port-forward list 2>/dev/null || true)
+  while read -r proto bind dst _extra; do
+    case "$proto" in ''|\#*) continue ;; esac
+    if ! echo "$existing" | grep -qF "$bind" || ! echo "$existing" | grep -qF "$dst"; then
+      timeout 10 "$BIN/easytier-cli" port-forward add "$proto" "$bind" "$dst" >>"$LOG" 2>&1 || true
+      existing=$(timeout 10 "$BIN/easytier-cli" port-forward list 2>/dev/null || true)
+      if echo "$existing" | grep -qF "$bind" && echo "$existing" | grep -qF "$dst"; then
+        log "port-forward re-applied: $proto $bind -> $dst"
+      else
+        log "port-forward add FAILED: $proto $bind -> $dst"
+        PF_FAILED=1
+      fi
+    fi
+  done < "$PF_RULES"
+}
+
 # Data-plane health: hub reachable through SOCKS5 = mesh path alive.
 # Hub unreachable 3 rounds in a row -> easytier data plane is stalled,
 # restart easytier-core (loop restarts it). Hub reachable but our own
 # sample stale -> komari-agent's WS is dead, restart komari-agent.
 # Fresh processes get a grace period so a normal (re)connect is not
-# mistaken for a stall.
+# mistaken for a stall. The hub probe is THE verdict; a third-party
+# banner is auxiliary only and never flips this verdict.
+stall_round() { # one failed round: count it, restart at FAIL_MAX
+  FAIL=$((FAIL + 1))
+  if [ "$FAIL" -ge "$FAIL_MAX" ]; then
+    epid=$(pgrep -x easytier-core | head -1)
+    if [ -n "$epid" ] && [ "$(pid_etimes "$epid")" -gt 120 ]; then
+      log "easytier data-plane stalled ($1, ${FAIL} rounds), restarting easytier-core"
+      kill "$epid" 2>/dev/null
+    else
+      log "easytier data-plane stalled but easytier too fresh to restart, waiting"
+    fi
+    FAIL=0
+    COOLDOWN=$COOLDOWN_ROUNDS
+  fi
+}
+
 check_dataplane() {
   if [ "$COOLDOWN" -gt 0 ]; then
     COOLDOWN=$((COOLDOWN - 1))
@@ -144,6 +228,10 @@ check_dataplane() {
   fi
   if hub_reachable; then
     FAIL=0
+    if ! peer_traffic_ok; then
+      log "hub reachable but no listed peer is p2p-with-traffic, counting a stall round"
+      stall_round "no p2p peer with traffic"
+    fi
     kpid=$(pgrep -x komari-agent | head -1)
     if [ -n "$kpid" ] && [ "$(pid_etimes "$kpid")" -gt 300 ]; then
       age=$(komari_age_s)
@@ -153,28 +241,34 @@ check_dataplane() {
       fi
     fi
   else
-    FAIL=$((FAIL + 1))
-    if [ "$FAIL" -ge "$FAIL_MAX" ]; then
-      epid=$(pgrep -x easytier-core | head -1)
-      if [ -n "$epid" ] && [ "$(pid_etimes "$epid")" -gt 120 ]; then
-        log "easytier data-plane stalled (hub unreachable ${FAIL} rounds), restarting easytier-core"
-        kill "$epid" 2>/dev/null
-      else
-        log "easytier data-plane stalled but easytier too fresh to restart, waiting"
-      fi
-      FAIL=0
-      COOLDOWN=$COOLDOWN_ROUNDS
-    fi
+    stall_round "hub unreachable"
   fi
 }
 
-log "easytier-keepalive v2 started pid=$$"
+write_status() {
+  overall=ok
+  [ "$FAIL" -ge "$FAIL_MAX" ] && overall=failed
+  [ "${PF_FAILED:-0}" = "1" ] && overall=failed
+  pgrep -x easytier-core >/dev/null 2>&1 || overall=failed
+  printf '{"time":"%s","overall":"%s","stall_count":%s,"checks":{"process":"%s","hub_probe":"%s","peer_traffic":"%s","port_forward":"%s"}}\n' \
+    "$(date '+%Y-%m-%dT%H:%M:%S%z')" "$overall" "$FAIL" \
+    "$(pgrep -x easytier-core >/dev/null 2>&1 && echo ok || echo failed)" \
+    "$(hub_reachable && echo ok || echo failed)" \
+    "$(peer_traffic_ok && echo ok || echo failed)" \
+    "$([ "${PF_FAILED:-0}" = "1" ] && echo failed || echo ok)" \
+    > "$STATUS.tmp" && mv "$STATUS.tmp" "$STATUS"
+}
+
+log "easytier-keepalive v3 started pid=$$"
 FAIL=0
 COOLDOWN=0
+PF_FAILED=0
 while true; do
   ensure_easytier
   ensure_komari
   check_dataplane
+  reapply_port_forwards
+  write_status
   rotate
   sleep 10
 done
