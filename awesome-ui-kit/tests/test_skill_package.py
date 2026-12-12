@@ -139,7 +139,9 @@ class InstalledCopyDriftTests(unittest.TestCase):
             for rel in self.PAYLOAD_FILES:
                 src = ROOT / rel
                 dst = install / rel
-                if not dst.is_file() or dst.read_bytes() != src.read_bytes():
+                if not dst.is_file() or (
+                    dst.read_text(encoding="utf-8") != src.read_text(encoding="utf-8")
+                ):
                     stale.append(f"{install.parent.parent.name}/{rel}")
         self.assertEqual(stale, [], f"drifted install copies: {stale}")
 

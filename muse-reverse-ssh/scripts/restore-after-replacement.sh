@@ -73,32 +73,54 @@ snapshot() {
 }
 
 restore() {
-  # 1. sshd binary (offline deb cache — apt main lists may not be reachable
-  #    right after a replacement, and the platform's own reconciliation
-  #    may hold the dpkg lock for minutes; the cache avoids both).
-  if [ ! -x /usr/sbin/sshd ]; then
-    if ls "$DEB_CACHE"/openssh-*.deb >/dev/null 2>&1; then
-      log "sshd missing, installing from deb cache"
-      DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold \
-        -i "$DEB_CACHE"/openssh-*.deb || true
-    else
-      log "sshd missing and no deb cache at $DEB_CACHE — install openssh-server by hand"
-    fi
-  fi
+  restore_rc=0
+  ssh_changed=0
 
-  # 2. ssh host keys (only if missing: restoring over live keys would
-  #    change the fingerprint under running sessions), drop-in, root keys.
+  # 1. Place ssh host keys, sshd drop-in, and root authorized_keys BEFORE
+  #    installing openssh-server: postinst generates fresh keys whenever
+  #    /etc/ssh/ssh_host_*_key is absent and starts sshd immediately, so
+  #    putting our keys and drop-in in first keeps the fingerprint stable
+  #    and ensures sshd starts with our mesh hardening already active.
+  mkdir -p /etc/ssh /etc/ssh/sshd_config.d
   if [ -f "$PB/ssh_host_ed25519_key" ] && [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then
     log "restoring ssh host keys"
     install -m 600 "$PB"/ssh_host_*_key /etc/ssh/ 2>/dev/null || true
     install -m 644 "$PB"/ssh_host_*_key.pub /etc/ssh/ 2>/dev/null || true
+    ssh_changed=1
   fi
-  [ -f "$PB/$SSH_DROPIN" ] && install -m 644 "$PB/$SSH_DROPIN" "/etc/ssh/sshd_config.d/$SSH_DROPIN"
+  if [ -f "$PB/$SSH_DROPIN" ] && ! cmp -s "$PB/$SSH_DROPIN" "/etc/ssh/sshd_config.d/$SSH_DROPIN" 2>/dev/null; then
+    install -m 644 "$PB/$SSH_DROPIN" "/etc/ssh/sshd_config.d/$SSH_DROPIN"
+    ssh_changed=1
+  fi
   install -d -m 700 /root/.ssh
-  [ -f "$PB/authorized_keys" ] && install -m 600 "$PB/authorized_keys" /root/.ssh/authorized_keys
+  if [ -f "$PB/authorized_keys" ] && ! cmp -s "$PB/authorized_keys" /root/.ssh/authorized_keys 2>/dev/null; then
+    install -m 600 "$PB/authorized_keys" /root/.ssh/authorized_keys
+  fi
+
+  # 2. sshd binary (full offline deb cache — install all *.deb including
+  #    dependency closure; apt main lists may be unreachable right after a
+  #    replacement and platform reconciliation may hold the dpkg lock).
+  if [ ! -x /usr/sbin/sshd ]; then
+    if ls "$DEB_CACHE"/*.deb >/dev/null 2>&1; then
+      log "sshd missing, installing from deb cache"
+      if ! DEBIAN_FRONTEND=noninteractive dpkg --force-confdef --force-confold \
+          -i "$DEB_CACHE"/*.deb; then
+        log "WARN: dpkg returned non-zero installing $DEB_CACHE/*.deb"
+        restore_rc=1
+      fi
+    else
+      log "sshd missing and no deb cache at $DEB_CACHE — install openssh-server by hand"
+      restore_rc=1
+    fi
+    if [ ! -x /usr/sbin/sshd ]; then
+      log "ERROR: /usr/sbin/sshd still missing after package step"
+      restore_rc=1
+    fi
+  fi
 
   # 3. systemd units for the watch loop and the agent (ssh.service ships
   #    with the OS; the custom units are the ones that live on the overlay).
+  mkdir -p /etc/systemd/system
   for u in $SERVICES; do
     case "$u" in
       ssh) continue ;;
@@ -109,14 +131,24 @@ restore() {
 
   # 4. start services (ssh first, then the loop which heals easytier
   #    itself, then the agent; the loop re-adds port-forwards on its
-  #    first healthy round).
+  #    first healthy round). Reload ssh if keys/drop-in changed under a
+  #    running sshd.
   mkdir -p /run/sshd
   for u in $SERVICES; do
     systemctl enable --now "$u.service" || systemctl enable --now "$u" || true
   done
+  if [ "$ssh_changed" = "1" ] && [ -x /usr/sbin/sshd ]; then
+    if /usr/sbin/sshd -t; then
+      systemctl reload-or-restart ssh.service || systemctl reload-or-restart ssh || true
+    else
+      log "ERROR: sshd -t failed; refusing reload"
+      restore_rc=1
+    fi
+  fi
 
   log "done: $(systemctl is-active $SERVICES 2>&1 | tr '\n' ' ')"
   log "watch status refreshes within ~60s: $WATCH_DIR/status.json"
+  return "$restore_rc"
 }
 
 case "${1:-restore}" in
