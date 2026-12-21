@@ -230,7 +230,7 @@ The template is now fleet-loop v3 (`scripts/easytier-keepalive.sh`):
 
 - **The hub probe is the only data-plane verdict.** A third-party banner is demoted to an auxiliary field in the status JSON; it never flips the verdict.
 - **Peer traffic check:** where `easytier-cli` is available, a listed hub counts only if it is `p2p` **and** has moved bytes (rx or tx > 0 B). If no listed hub qualifies, that counts as a stall round (same `FAIL_MAX=3`, grace, and cooldown as a failed hub probe). The check is skipped when no hub hostnames are configured or the CLI is absent.
-- **Port-forward rules** (optional `$FLEET/port-forward.rules`, one `proto bind_addr dst_addr` per line) are re-applied check-then-add on healthy rounds and judged by re-listing the rules afterwards, not by the `add` exit code.
+- **Port-forward rules** (optional `$FLEET/port-forward.rules`, one `proto bind_addr dst_addr` per line) are re-applied check-then-add on healthy rounds and judged by re-listing the rules afterwards, not by the `add` exit code. The failure flag is a per-round verdict reset before every re-apply, never sticky — a transient RPC race right after a core restart once left `port_forward=failed` in status forever while the rule and hub probe were healthy (2026-12-21, lightning-studio).
 - **Status JSON every round** (atomic write): time, overall, stall count, and per-check fields, so an external supervisor reads health without parsing logs.
 - **One timezone** (`export TZ=...`) across loop and check scripts.
 
